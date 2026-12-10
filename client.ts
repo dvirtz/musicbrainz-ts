@@ -57,6 +57,8 @@ export interface AppInfo {
 export interface IncludeOptions<Include> {
   /** Include parameters to request additional data. */
   inc?: Include[];
+  /** Signal used to cancel the request, including any rate-limit wait. */
+  signal?: AbortSignal;
 }
 
 /** Options for a lookup request. */
@@ -153,7 +155,7 @@ export class MusicBrainzClient {
       inc: options.inc?.join("+"),
       status: options.status?.join("|"),
       type: options.type?.join("|"),
-    });
+    }, { signal: options.signal });
   }
 
   /** Looks up the collection with the given MBID, including its contents. */
@@ -191,7 +193,7 @@ export class MusicBrainzClient {
       const result: Url<Include> | UrlResults<Include> = await this.get("url", [
         ["inc", options.inc?.join("+")],
         ...resource.map<[string, string]>((url) => ["resource", url.href]),
-      ]);
+      ], { signal: options.signal });
       if ("urls" in result) {
         return result.urls;
       } else {
@@ -218,6 +220,7 @@ export class MusicBrainzClient {
   async get(
     endpoint: string,
     query?: Query<string | number | undefined>,
+    init?: RequestInit,
     // deno-lint-ignore no-explicit-any
   ): Promise<any> {
     const endpointUrl = new URL(endpoint, this.apiBaseUrl);
@@ -233,9 +236,9 @@ export class MusicBrainzClient {
       endpointUrl.search = new URLSearchParams(definedParams).toString();
     }
 
-    const response = await this.#request(endpointUrl, {
+    const response = await this.request(endpointUrl, {
+      ...init,
       method: "GET",
-      headers: this.#headers,
     });
 
     const data = await response.json();
@@ -246,7 +249,14 @@ export class MusicBrainzClient {
     }
   }
 
-  async #request(url: URL, init?: RequestInit): Promise<Response> {
+  /**
+   * Sends a rate-limited request and returns its raw response.
+   *
+   * Relative URLs are resolved against {@linkcode apiBaseUrl}. The caller is
+   * responsible for checking the HTTP status and reading the response body.
+   */
+  async request(url: string | URL, init?: RequestInit): Promise<Response> {
+    init?.signal?.throwIfAborted();
     if (this.#queuedRequests >= this.#maxQueueSize) {
       throw new RateLimitError(
         "Too many requests queued, please wait and try again",
@@ -254,11 +264,20 @@ export class MusicBrainzClient {
     }
 
     this.#queuedRequests++;
-    await this.#rateLimitDelay;
 
     let response: Response;
     try {
-      response = await fetch(url, init);
+      await delay(Math.max(0, this.#rateLimitReset - Date.now()), {
+        signal: init?.signal ?? undefined,
+      });
+      const headers = new Headers(this.#headers);
+      new Headers(init?.headers).forEach((value, name) =>
+        headers.set(name, value)
+      );
+      response = await fetch(new URL(url, this.apiBaseUrl), {
+        ...init,
+        headers,
+      });
     } finally {
       this.#queuedRequests--;
     }
@@ -270,15 +289,12 @@ export class MusicBrainzClient {
         /** Unix time in seconds when the current time window expires. */
         const rateLimitReset = response.headers.get("X-RateLimit-Reset");
         if (rateLimitReset) {
-          const rateLimitDelay = parseInt(rateLimitReset) * 1000 - Date.now();
-          if (rateLimitDelay > 0) {
-            this.#rateLimitDelay = delay(rateLimitDelay);
-          }
+          this.#rateLimitReset = parseInt(rateLimitReset) * 1000;
         }
       }
     } else {
       // Fallback to strict rate limiting (1 req/s) if no header is present.
-      this.#rateLimitDelay = delay(1000);
+      this.#rateLimitReset = Date.now() + 1000;
     }
 
     return response;
@@ -289,7 +305,7 @@ export class MusicBrainzClient {
   #headers: HeadersInit;
   #maxQueueSize: number;
   #queuedRequests = 0;
-  #rateLimitDelay = Promise.resolve();
+  #rateLimitReset = 0;
 }
 
 /** `URLSearchParams` compatible query parameters. */
